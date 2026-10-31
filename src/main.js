@@ -125,7 +125,7 @@ const ENEMY_TYPES = {
   },
   rpg: {
     name: 'Hamas RPG gunner', weapon: 'RPG-7', hp: 110, speed: 3.1, range: 85, prefer: 45,
-    rocket: true, rocketCd: 6, react: 1.1, gun: 'rpg',
+    rocket: true, rocketCd: 8, react: 1.1, gun: 'rpg',
   },
   sniper: {
     name: 'Hamas sniper', weapon: 'Al-Ghoul rifle', hp: 80, speed: 3.0, range: 160, prefer: 999,
@@ -375,14 +375,21 @@ let glintMat = null;
 let enemySeq = 1, nadeSeq = 1, rocketSeq = 1;
 let net = null;
 let spectateI = 0;
+const MAX_RPG_ALIVE = 2;
+function aliveRpgCount() {
+  let n = 0;
+  for (const e of enemies) if (!e.dead && e.typeId === 'rpg') n++;
+  return n;
+}
 function pickEnemyType() {
   const w = S.wave;
   const pool = [['hamas', 50], ['pij', 30]];
-  if (w >= 2) pool.push(['rpg', 8 + w * 1.5]);
+  if (w >= 2) pool.push(['rpg', 6 + w * 0.75]);
   if (w >= 3) pool.push(['sniper', 5 + w]);
-  const total = pool.reduce((a, p) => a + p[1], 0);
+  const roll = aliveRpgCount() >= MAX_RPG_ALIVE ? pool.filter(([id]) => id !== 'rpg') : pool;
+  const total = roll.reduce((a, p) => a + p[1], 0);
   let r = Math.random() * total;
-  for (const [id, wt] of pool) { r -= wt; if (r <= 0) return id; }
+  for (const [id, wt] of roll) { r -= wt; if (r <= 0) return id; }
   return 'hamas';
 }
 
@@ -394,7 +401,8 @@ function spawnEnemyOf(typeId, pos, emerge) {
     t, typeId, nid: enemySeq++, ch, hp: t.hp * (1 + Math.max(0, S.wave - 1) * 0.08),
     pos: pos.clone(),
     rot: rand(0, Math.PI * 2), emerge, dead: false, deathT: 0, removeT: 12, fallDir: 1,
-    losT: rand(0, 0.3), vis: false, seen: false, reactT: 0, fireT: 0, burstLeft: 0,
+    losT: rand(0, 0.3), vis: false, seen: false, reactT: 0,
+    fireT: typeId === 'rpg' ? rand(3, 5) : 0, burstLeft: 0,
     aimT: 0, strafeDir: 0, strafeT: 0, flinch: 0, moving: false, speed: 0, glint: null,
   };
   ch.root.rotation.order = 'YXZ';

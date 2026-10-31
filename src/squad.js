@@ -203,10 +203,11 @@ export function createSquad({ scene, player, enemies, WEAPONS, damageEnemy, onDo
       } else if (b.mag < b.def.mag * 0.5) b.reloadT = 0;
 
       const fwd = b.vel.x * -Math.sin(b.yaw) + b.vel.z * -Math.cos(b.yaw);
+      const strafe = b.vel.x * Math.cos(b.yaw) + b.vel.z * -Math.sin(b.yaw);
       b.body.root.position.copy(b.pos);
       b.body.root.rotation.y = b.yaw + Math.PI;
       b.body.update(dt, {
-        speed: sp, back: fwd < -0.3, pitch: b.pitch, crouch: false, sprint: speed > 5 && !e, ads: e ? 1 : 0,
+        speed: sp, fwd, strafe, back: fwd < -0.3, pitch: b.pitch, crouch: false, sprint: speed > 5 && !e, ads: e ? 1 : 0,
         reloadP: b.reloadT >= 0 ? Math.min(1, b.reloadT / b.def.reload) : -1, empty: b.mag === 0, kick: b.kick, switchK: 0,
       });
     }
