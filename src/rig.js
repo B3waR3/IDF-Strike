@@ -263,22 +263,3 @@ export function curlFingers(H, curl, thumbCurl = curl * 0.5, spread = 1, open = 
   }
   H.hand.updateMatrixWorld(true);
 }
-// CC bind fingers are already a fist; local identity is the T-pose open. `amount` 0 = fist (bind), 1 = flat open
-// (identity plus a little reverse curl — the skinned glove still reads as a claw at pure identity).
-const _openQ = new THREE.Quaternion();
-export function openFingers(H, amount = 1, indexAmount = null, thumbAmount = null) {
-  const a = Math.min(1, Math.max(0, amount));
-  const idx = indexAmount == null ? a : Math.min(1, Math.max(0, indexAmount));
-  const th = thumbAmount == null ? a : Math.min(1, Math.max(0, thumbAmount));
-  for (const j of H.joints) {
-    const t = j.index ? idx : j.thumb ? th : a;
-    j.b.quaternion.slerpQuaternions(j.rest, _openQ.identity(), t);
-    // Flatten past T-pose once mostly open; skip thumbs (they look wrong hyperextended).
-    if (!j.thumb && t > 0.85) {
-      const flat = (t - 0.85) / 0.15; // 0..1 over the last stretch
-      const deg = j.i === 1 ? -0.55 : j.i === 2 ? -0.7 : -0.45;
-      j.b.quaternion.multiply(_q.setFromAxisAngle(j.axis, deg * flat));
-    }
-  }
-  H.hand.updateMatrixWorld(true);
-}

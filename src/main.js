@@ -3,7 +3,7 @@ import { loadAssets, assets } from './assets.js';
 import { createRenderer, createPipeline, QUALITY, LAYER_FX, LAYER_HITBOX } from './gfx.js';
 import { initEffects, updateEffects, spawnParticle, spawnTracer, addDecal, clearDecals, impactFx, bloodFx, explosionFx, spawnCasing, TEX } from './effects.js';
 import { buildWorld, world, HALF, colliders, mapRects, shafts, raycastWorld, hasLOS, inSunlight, resolveCollisions, groundHeightAt, buildNav, updateFlow, flowDir } from './world.js';
-import { createCharacter, createPlayerBody } from './characters.js';
+import { createCharacter, createPlayerBody, EMOTE_LEN } from './characters.js';
 import { singlePassTransparent } from './merge.js';
 import { buildViewModel, buildGrenadeViewModel, buildMedViewModel, NADE_TIMING, STAB_TIMING } from './viewmodels.js';
 import { MED_TIMING } from './bandage.js';
@@ -2386,8 +2386,17 @@ function updateWeapon(dt) {
   camera.updateMatrixWorld();
   if (S.emote && !S.thirdPerson) {
     const back = V(Math.sin(player.yaw), 0.15, Math.cos(player.yaw));
-    camera.position.addScaledVector(back, 2.1);
-    camera.lookAt(player.pos.x, player.pos.y + 1.35, player.pos.z);
+    if (player.prone) {
+      // Lying down, the body stretches out ahead of the feet and hides a gesture from behind; watch the
+      // head and arms from high up at the front right, the side the gesturing arm is on.
+      const rx = Math.cos(player.yaw), rz = -Math.sin(player.yaw);
+      const at = V(player.pos.x - back.x * 1.05, player.pos.y + 0.32, player.pos.z - back.z * 1.05);
+      camera.position.set(at.x - back.x * 1.25 + rx * 0.8, at.y + 0.6, at.z - back.z * 1.25 + rz * 0.8);
+      camera.lookAt(at);
+    } else {
+      camera.position.addScaledVector(back, 2.1);
+      camera.lookAt(player.pos.x, player.pos.y + 1.35, player.pos.z);
+    }
   }
 
   // Over-the-shoulder camera, pulled in when a wall is behind the player. Scoped ADS goes back to first person.
@@ -2627,7 +2636,7 @@ function frame(dt) {
     }
     if (S.wallhack || S._wh) { syncWallhack(); S._wh = S.wallhack; }
     if (S.state === 'playing') {
-      if (S.emote) { S.emoteT += dt; if (S.emoteT > 2.4) S.emote = ''; }
+      if (S.emote) { S.emoteT += dt; if (S.emoteT > EMOTE_LEN) S.emote = ''; }
       updateHUD(dt);
       drawMinimap();
       drawBigMap();

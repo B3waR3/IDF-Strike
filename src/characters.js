@@ -5,12 +5,15 @@ import { models, makeGun } from './models.js';
 import { shareSkeletons } from './merge.js';
 import { LAYER_HITBOX } from './gfx.js';
 import { TEX } from './effects.js';
-import { ccBones, retargetClips, solveIK, analyzeHand, forearmTwist, orientHand, curlFingers, openFingers } from './rig.js';
+import { ccBones, retargetClips, solveIK, analyzeHand, forearmTwist, orientHand, curlFingers } from './rig.js';
 import { makeGrenadeMesh } from './grenade.js';
 import { NADE_TIMING, STAB_TIMING } from './viewmodels.js';
 import { MED_TIMING, BAND_R, makeBandage, newFrame, forearmFrame, wrapPhase, aroundArm, placeBandage, hideBandage } from './bandage.js';
-import { POSES } from './poses.js';
 import { HOLDPOSE } from './holdpose.js';
+import { GESTURES } from './gestures.js';
+
+// Seconds an emote plays; the body eases into it and back out at the ends.
+export const EMOTE_LEN = 2.4;
 
 // Per-faction tints multiplied over the militant model's camo textures (material name -> colour).
 const LOOKS = {
@@ -216,30 +219,40 @@ function rotateWorld(bone, qW) {
 // world-space turn away from the operator's file pose; local rotations are rebuilt from this rig's
 // own file pose, so the hold lands exactly as posed. `inHand` is the gun frame in the right hand's space.
 const ccShort = (n) => n.replace(/_\d+$/, '').replace(/^CC_Base_/, '');
-function buildHolds(model) {
+// The rig's bones by CC short name, each with its file-pose local and world rotation.
+function filePose(model) {
   const bones = {};
   model.traverse((o) => { if (o.isBone) bones[ccShort(o.name)] = o; });
   model.updateMatrixWorld(true);
   const rest = new Map();
   for (const b of Object.values(bones)) rest.set(b, { q: b.quaternion.clone(), w: b.getWorldQuaternion(new THREE.Quaternion()) });
+  return { bones, rest };
+}
+// Local rotations of a Blender pose. `turned` maps bones to their world-space turn away from the file
+// pose; bones between them keep their file-pose local rotation and just follow their parents.
+function rebuildLocals(rest, turned) {
+  const posed = new Map();
+  const world = (b) => {
+    if (!posed.has(b)) {
+      if (turned.has(b)) posed.set(b, turned.get(b).clone().multiply(rest.get(b).w));
+      else if (b.parent?.isBone) posed.set(b, world(b.parent).clone().multiply(rest.get(b).q));
+      else posed.set(b, rest.get(b).w.clone());
+    }
+    return posed.get(b);
+  };
+  const local = [];
+  for (const b of turned.keys()) {
+    const pw = b.parent.isBone ? world(b.parent) : b.parent.getWorldQuaternion(new THREE.Quaternion());
+    local.push([b, pw.clone().invert().multiply(world(b))]);
+  }
+  return local;
+}
+function buildHolds(model, { bones, rest }) {
   const out = {};
   for (const [id, spec] of Object.entries(HOLDPOSE)) {
     const turned = new Map();
     for (const [n, v] of Object.entries(spec.bones)) if (bones[n]) turned.set(bones[n], new THREE.Quaternion(...v));
-    const posed = new Map();
-    const world = (b) => {
-      if (!posed.has(b)) {
-        if (turned.has(b)) posed.set(b, turned.get(b).clone().multiply(rest.get(b).w));
-        else if (b.parent?.isBone) posed.set(b, world(b.parent).clone().multiply(rest.get(b).q));
-        else posed.set(b, rest.get(b).w.clone());
-      }
-      return posed.get(b);
-    };
-    const local = [];
-    for (const b of turned.keys()) {
-      const pw = b.parent.isBone ? world(b.parent) : b.parent.getWorldQuaternion(new THREE.Quaternion());
-      local.push([b, pw.clone().invert().multiply(world(b))]);
-    }
+    const local = rebuildLocals(rest, turned);
     for (const [b, lq] of local) b.quaternion.copy(lq);
     model.updateMatrixWorld(true);
     const gun = new THREE.Matrix4().compose(W3(...spec.gun.p), new THREE.Quaternion(...spec.gun.q), W3(1, 1, 1));
@@ -251,6 +264,58 @@ function buildHolds(model) {
     model.updateMatrixWorld(true);
     out[id] = { local, inHand, off };
   }
+  return out;
+}
+
+// Karambit hold and emotes posed in Blender (tools/author-gestures.py). Every body shares the operator's
+// file pose, so the rebuilt local rotations are built once, aligned with each set's bone names.
+let gestureCache = null;
+function buildGestures(model, { bones, rest }) {
+  if (gestureCache) return gestureCache;
+  let worst = 0, worstAt = '';
+  const apply = (names, qs) => {
+    names.forEach((n, i) => bones[n].quaternion.copy(qs[i]));
+    model.updateMatrixWorld(true);
+  };
+  const reset = () => {
+    for (const [b, r] of rest) b.quaternion.copy(r.q);
+    model.updateMatrixWorld(true);
+  };
+  const set = (g, label) => {
+    const poses = {};
+    for (const [name, qs] of Object.entries(g.poses)) {
+      const local = new Map(rebuildLocals(rest, new Map(g.bones.map((n, i) => [bones[n], new THREE.Quaternion(...qs[i])]))));
+      poses[name] = g.bones.map((n) => local.get(bones[n]));
+      // Prone poses were measured on the upright model as well, so every pose checks the same way.
+      apply(g.bones, poses[name]);
+      for (const [n, p] of Object.entries(g.check[name])) {
+        const d = bones[n].getWorldPosition(W3()).distanceTo(W3(...p));
+        if (d > worst) { worst = d; worstAt = `${label} ${name} ${n}`; }
+      }
+      reset();
+    }
+    return { names: g.bones, poses, track: g.track };
+  };
+  const knife = set(GESTURES.knife, 'knife');
+  apply(knife.names, knife.poses.ready);
+  const gun = new THREE.Matrix4().compose(W3(...GESTURES.knife.gun.p), new THREE.Quaternion(...GESTURES.knife.gun.q), W3(1, 1, 1));
+  knife.inHand = new THREE.Matrix4().copy(bones.R_Hand.matrixWorld).invert().multiply(gun);
+  reset();
+  const emotes = {};
+  for (const [id, e] of Object.entries(GESTURES.emotes)) emotes[id] = { stand: set(e.stand, id), prone: set(e.prone, `${id} prone`) };
+  if (worst > 0.01) console.warn(`gesture ${worstAt}: rebuilt pose is ${worst.toFixed(3)} m off the Blender pose`);
+  gestureCache = { knife, emotes };
+  return gestureCache;
+}
+// A pose track [[seconds, pose], ...] sampled at t into out[], eased between keys.
+function sampleTrack(set, track, t, out) {
+  let i = 0;
+  while (i < track.length - 2 && t >= track[i + 1][0]) i++;
+  const j = Math.min(i + 1, track.length - 1);
+  const a = set.poses[track[i][1]], b = set.poses[track[j][1]];
+  const span = track[j][0] - track[i][0];
+  const s = span > 0 ? smooth((t - track[i][0]) / span) : 0;
+  for (let k = 0; k < a.length; k++) out[k].slerpQuaternions(a[k], b[k], s);
   return out;
 }
 
@@ -562,17 +627,23 @@ export function createPlayerBody() {
   });
   const B = ccBones(model);
   model.updateMatrixWorld(true);
-  const holds = buildHolds(model);
+  const file = filePose(model);
+  const holds = buildHolds(model, file);
+  const gest = buildGestures(model, file);
+  const knifeB = gest.knife.names.map((n) => file.bones[n]);
+  // Per emote, every bone either version moves, with its index in the standing and prone pose lists.
+  const emoteB = {};
+  for (const [id, e] of Object.entries(gest.emotes)) {
+    const u = new Map(e.stand.names.map((n, i) => [n, { b: file.bones[n], s: i, p: -1 }]));
+    e.prone.names.forEach((n, i) => { if (u.has(n)) u.get(n).p = i; else u.set(n, { b: file.bones[n], s: -1, p: i }); });
+    emoteB[id] = [...u.values()];
+  }
+  const most = Math.max(knifeB.length, ...Object.values(gest.emotes).flatMap((e) => [e.stand.names.length, e.prone.names.length]));
+  const qA = Array.from({ length: most }, () => new THREE.Quaternion()), qB = Array.from({ length: most }, () => new THREE.Quaternion());
   const legRest = {};
   for (const n of ['Hips', 'LeftUpLeg', 'RightUpLeg', 'LeftLeg', 'RightLeg', 'LeftFoot', 'RightFoot']) {
     if (B[n]) legRest[n] = B[n].quaternion.clone();
   }
-  const torsoRest = {};
-  for (const n of ['Spine', 'Spine1', 'Spine2', 'Neck', 'NeckTwist02', 'Head', 'LeftShoulder', 'RightShoulder']) {
-    if (B[n]) torsoRest[n] = B[n].quaternion.clone();
-  }
-  // Which way the face points, in the head bone's local space, while the body is standing straight.
-  const headFaceL = new THREE.Vector3(0, 0, 1).applyQuaternion(B.Head.getWorldQuaternion(new THREE.Quaternion()).invert());
   const HR = analyzeHand(B, 'R'), HL = analyzeHand(B, 'L');
   forearmTwist(HR, B, 'R');
   forearmTwist(HL, B, 'L');
@@ -634,7 +705,8 @@ export function createPlayerBody() {
   const gripW = W3(), foreW = W3(), poleR = W3(), poleL = W3(), handW = W3(), a = W3(), b = W3();
   const fwdW = W3(), upW = W3(), rightW = W3(), tmp = W3(), X = W3(), Y = W3(), Z = W3(), local = W3();
   const q = new THREE.Quaternion();
-  let aim = 0, lower = 0, crouchK = 0, proneK = 0, crawlT = 0, flashT = 0, standK = 0, strafePhase = 0;
+  let aim = 0, lower = 0, crouchK = 0, proneK = 0, crawlT = 0, flashT = 0, strafePhase = 0;
+  let stride = 0, gaitSpeed = 0, knifeRun = 0;
 
   // Grenade throw in root space (faces +Z, right hand is -X): pin pull at the chest, cock back over
   // the shoulder, overhand release, follow-through. Timing matches the first-person animation.
@@ -739,42 +811,40 @@ export function createPlayerBody() {
     placeBandage(kit, root, t, arm, rollW, packQ);
   }
 
-  // Karambit in the right fist, claw forward. Left hand is a relaxed guard beside the chest.
-  const K_READY = K(-0.28, 1.18, 0.32), K_COCK = K(-0.42, 1.46, -0.06), K_THRUST = K(-0.12, 1.16, 0.58);
-  const K_OFF = K(0.3, 1.14, 0.18);
-  function knifePose(st, dy) {
-    const T = STAB_TIMING;
-    const t = st.stab;
-    if (t >= 0) path([[0, K_READY], [T.cock, K_COCK], [T.hit, K_THRUST], [0.32, K_THRUST], [T.dur, K_READY]], t, a);
-    else a.copy(K_READY);
-    a.y += dy;
-    b.copy(K_OFF).y += dy;
-    if (proneK > 0.01) { a.lerp(K(-0.2, 0.28, 0.52), proneK); b.lerp(K(0.18, 0.24, 0.36), proneK); }
-    gunFrame.visible = true;
-    gunPivot.position.copy(a);
-    // The mesh's blade is local -Y. Pitch it forward so the claw leads, instead of hanging at the ground.
-    gunPivot.rotation.set(0.85, 0.25, -0.35);
-    if (st.inspect >= 0) {
-      const s = Math.sin(Math.min(1, st.inspect) * Math.PI);
-      gunPivot.rotation.y += 1.1 * s;
-      gunPivot.rotation.x -= 0.4 * s;
-      gunPivot.position.y += 0.12 * s;
-    }
+  // Karambit posed in Blender: index finger through the ring, the claw out under the little finger,
+  // left hand up as a loose guard. Stabs and the inspect play authored keys; lying down blends to the
+  // prone keys.
+  const STAB_KEYS = [[0, 'ready'], [STAB_TIMING.cock, 'cock'], [STAB_TIMING.hit, 'thrust'], [0.32, 'thrust'], [STAB_TIMING.dur, 'ready']];
+  const STAB_PRONE = [[0, 'proneReady'], [STAB_TIMING.hit, 'proneThrust'], [0.32, 'proneThrust'], [STAB_TIMING.dur, 'proneReady']];
+  const INSPECT_KEYS = [[0, 'ready'], [0.18, 'inspectA'], [0.5, 'inspectB'], [0.82, 'inspectA'], [1, 'ready']];
+  const READY = [[0, 'ready']], READY_PRONE = [[0, 'proneReady']];
+  function knifePose(st, dt) {
+    const G = gest.knife;
+    const stab = st.stab >= 0, inspect = !stab && st.inspect >= 0;
+    sampleTrack(G, stab ? STAB_KEYS : inspect ? INSPECT_KEYS : READY, stab ? st.stab : inspect ? Math.min(1, st.inspect) : 0, qA);
+    // On the move the guard eases into the running carry, unless a stab or the inspect is playing.
+    knifeRun += ((stab || inspect ? 0 : smooth(((st.speed || 0) - 1) / 3)) - knifeRun) * Math.min(1, dt * 6);
+    if (knifeRun > 0.001) for (let i = 0; i < knifeB.length; i++) qA[i].slerp(G.poses.run[i], knifeRun);
+    sampleTrack(G, stab ? STAB_PRONE : READY_PRONE, stab ? st.stab : 0, qB);
+    for (let i = 0; i < knifeB.length; i++) knifeB[i].quaternion.slerpQuaternions(qA[i], qB[i], proneK);
     root.updateMatrixWorld(true);
-    const { gun } = cur;
-    gun.root.localToWorld(gripW.copy(gun.grip));
-    root.localToWorld(handW.copy(b));
-    // Elbows out to the sides and slightly forward, not folded into the back.
-    root.localToWorld(poleR.set(-0.62, 1.12 + dy, 0.12));
-    root.localToWorld(poleL.set(0.5, 1.08 + dy, 0.1));
-    solveIK(B.RightArm, B.RightForeArm, B.RightHand, gripW, poleR);
-    solveIK(B.LeftArm, B.LeftForeArm, B.LeftHand, handW, poleL);
-    // Fist points forward with the palm down, so the wrist stays in line with the forearm.
-    root.getWorldQuaternion(q);
-    orientHand(HR, a.set(-0.05, -0.15, 1).applyQuaternion(q), b.set(0, -1, 0.05).applyQuaternion(q));
-    orientHand(HL, tmp.set(0.1, -0.2, 0.95).applyQuaternion(q), local.set(0.35, -0.85, 0).applyQuaternion(q));
-    curlFingers(HR, 1.25, 0.8);
-    curlFingers(HL, 0.4, 0.25);
+    pumpArms(stab || inspect ? 0.35 : 1);
+    placeGun(G.inHand);
+    gunFrame.visible = true;
+    gunPivot.visible = true;
+  }
+  // Walking and running pump the arms with the stride, each against its own leg: the upper arms swing
+  // about the shoulder line, the forward one bends further at the elbow, and the chest turns with them.
+  function pumpArms(k) {
+    const amp = k * Math.min(1, gaitSpeed / 2) * (0.3 + 0.25 * knifeRun) * (1 - proneK);
+    if (amp < 0.005) return;
+    const s = Math.max(-1.2, Math.min(1.2, stride));
+    turn(B.Spine2, Y, 0.2 * amp * s);
+    lineW.subVectors(B.LeftArm.getWorldPosition(a), B.RightArm.getWorldPosition(b)).normalize();
+    for (const [arm, fore, side] of [[B.RightArm, B.RightForeArm, -1], [B.LeftArm, B.LeftForeArm, 1]]) {
+      turn(arm, lineW, side * amp * s);
+      turn(fore, lineW, 0.6 * side * amp * s);
+    }
   }
 
   function leftTarget(p, empty, out, rest = null) {
@@ -798,6 +868,17 @@ export function createPlayerBody() {
   const gunM = new THREE.Matrix4(), frameInv = new THREE.Matrix4(), rootInv = new THREE.Matrix4();
   const want = W3(), lineW = W3(), dq = new THREE.Quaternion(), dqk = new THREE.Quaternion(), handQ = new THREE.Quaternion();
   const gunDir = (H, out) => out.set(0, 0, -1).transformDirection(gunM.multiplyMatrices(B.RightHand.matrixWorld, H.inHand));
+  // gunPivot -> gunFrame -> gun.root, placed so gun.root lands where the right hand holds it.
+  function placeGun(inHand) {
+    gunM.multiplyMatrices(B.RightHand.matrixWorld, inHand);
+    cur.gun.root.updateMatrix();
+    gunFrame.updateMatrix();
+    frameInv.multiplyMatrices(gunFrame.matrix, cur.gun.root.matrix).invert();
+    gunM.multiply(frameInv).premultiply(rootInv.copy(root.matrixWorld).invert());
+    gunM.decompose(gunPivot.position, gunPivot.quaternion, gunPivot.scale);
+    gunPivot.scale.set(1, 1, 1);
+    gunPivot.updateMatrixWorld(true);
+  }
   function holdPose(H, st, p, e, reloading, dy) {
     for (const [bone, lq] of H.local) bone.quaternion.copy(lq);
     root.updateMatrixWorld(true);
@@ -833,16 +914,7 @@ export function createPlayerBody() {
     turn(B.Head, X, -p * (1 - torso) * 0.7);
     // Mag change: cant the gun so the magazine well turns toward the support hand.
     if (e > 0) turn(B.RightHand, gunDir(H, tmp), e * (cur.pistol ? -0.35 : 0.5));
-
-    // gunPivot -> gunFrame -> gun.root, placed so gun.root lands where the right hand holds it.
-    gunM.multiplyMatrices(B.RightHand.matrixWorld, H.inHand);
-    cur.gun.root.updateMatrix();
-    gunFrame.updateMatrix();
-    frameInv.multiplyMatrices(gunFrame.matrix, cur.gun.root.matrix).invert();
-    gunM.multiply(frameInv).premultiply(rootInv.copy(root.matrixWorld).invert());
-    gunM.decompose(gunPivot.position, gunPivot.quaternion, gunPivot.scale);
-    gunPivot.scale.set(1, 1, 1);
-    gunPivot.updateMatrixWorld(true);
+    placeGun(H.inHand);
 
     let attached = false;
     if (reloading) {
@@ -866,59 +938,112 @@ export function createPlayerBody() {
     gunPivot.visible = true;
   }
 
-  function emoteArms(kind, t, drop_) {
+  // Emotes posed in Blender, standing and lying down. The weapon is put away and the body eases from
+  // whatever the arms were doing into the emote's keys, then back out before it ends.
+  const emoteQ = new THREE.Quaternion();
+  function emotePose(st) {
+    const id = gest.emotes[st.emote] ? st.emote : 'wave';
+    const E = gest.emotes[id];
+    const t = st.emoteT || 0;
     gunPivot.visible = false;
-    gunFrame.visible = false;
-    const anim = POSES.emotes?.[kind] || POSES.emotes?.wave;
-    if (anim?.keys?.length) {
-      const u = Math.min(0.999, (t % anim.dur) / anim.dur);
-      const keys = anim.keys;
-      let i = 0;
-      while (i < keys.length - 2 && u >= keys[i + 1].t) i++;
-      const ka = keys[i], kb = keys[i + 1] || ka;
-      const s = smooth((u - ka.t) / Math.max(1e-4, (kb.t - ka.t) || 1));
-      const ra = ka.right, rb = kb.right || ra;
-      const la = ka.left, lb = kb.left || la;
-      a.set(ra[0] + (rb[0] - ra[0]) * s, ra[1] + (rb[1] - ra[1]) * s + drop_, ra[2] + (rb[2] - ra[2]) * s);
-      b.set(la[0] + (lb[0] - la[0]) * s, la[1] + (lb[1] - la[1]) * s + drop_, la[2] + (lb[2] - la[2]) * s);
-    } else {
-      const s = Math.sin(t * 5);
-      a.set(-0.42, 1.35 + Math.max(0, s) * 0.5 + drop_, 0.2);
-      b.set(0.28, 0.95 + drop_, 0.16);
+    nade.root.visible = false;
+    hideBandage(kit);
+    const w = smooth(t / 0.2) * smooth((EMOTE_LEN - t) / 0.25);
+    if (w <= 0) return;
+    sampleTrack(E.stand, E.stand.track, t, qA);
+    sampleTrack(E.prone, E.prone.track, t, qB);
+    for (const u of emoteB[id]) {
+      const cur = u.b.quaternion;
+      emoteQ.slerpQuaternions(u.s >= 0 ? qA[u.s] : cur, u.p >= 0 ? qB[u.p] : cur, proneK);
+      cur.slerp(emoteQ, w);
     }
-    root.localToWorld(gripW.copy(a));
-    root.localToWorld(handW.copy(b));
-    root.localToWorld(poleR.set(-0.7, 1.35 + drop_, 0.15));
-    root.localToWorld(poleL.set(0.55, 1.1 + drop_, 0.05));
+  }
+
+  // Arms and weapon for one frame: empty hands, a grenade throw, bandaging, the knife or a gun hold.
+  function armsPose(st, dt, drop_) {
+    if (cur.unarmed) {
+      gunFrame.visible = false;
+      nade.root.visible = false;
+      hideBandage(kit);
+      // The idle clip hides the arms in the vest. Hang them at the sides so they read as arms.
+      root.updateMatrixWorld(true);
+      root.localToWorld(gripW.set(-0.32, 0.92 + drop_, 0.16));
+      root.localToWorld(handW.set(0.32, 0.92 + drop_, 0.16));
+      root.localToWorld(poleR.set(-0.62, 1.15 + drop_, 0.02));
+      root.localToWorld(poleL.set(0.62, 1.15 + drop_, 0.02));
+      solveIK(B.RightArm, B.RightForeArm, B.RightHand, gripW, poleR);
+      solveIK(B.LeftArm, B.LeftForeArm, B.LeftHand, handW, poleL);
+      root.getWorldQuaternion(q);
+      orientHand(HR, tmp.set(0, -0.8, 0.35).applyQuaternion(q), a.set(-0.4, 0.2, 0.6).applyQuaternion(q));
+      orientHand(HL, tmp.set(0, -0.8, 0.35).applyQuaternion(q), a.set(0.4, 0.2, 0.6).applyQuaternion(q));
+      curlFingers(HR, 0.45, 0.3);
+      curlFingers(HL, 0.45, 0.3);
+      return;
+    }
+
+    // Upper body follows the aim; sprinting and weapon swaps lower the gun.
+    lower += ((st.sprint || st.switchK > 0 ? 1 : 0) - lower) * Math.min(1, dt * 8);
+    aim += (st.pitch - aim) * Math.min(1, dt * 20);
+    const p = aim * (1 - lower) * (1 - proneK);
+    turn(B.Spine1, X, -p * 0.25);
+    turn(B.Spine2, X, -p * 0.25);
+    turn(B.Spine2, Y, (cur.pistol ? -0.1 : -0.35 * (1 - lower)) * (1 - proneK));
+    turn(B.Head, Y, cur.pistol ? 0.1 : 0.3 * (1 - lower));
+    turn(B.Head, X, -p * 0.35 + (cur.pistol ? 0 : 0.18 * st.ads));
+
+    const bandaging = st.ifak >= 0 && proneK < 0.5;
+    gunFrame.visible = !st.nade && !st.knife && !bandaging;
+    nade.root.visible = false;
+    hideBandage(kit);
+    if (st.nade) { throwPose(st.nade, drop_); return; }
+    if (bandaging) { medPose(st.ifak, drop_); return; }
+    if (st.knife) { knifePose(st, dt); return; }
+
+    const reloading = st.reloadP >= 0;
+    const e = reloading ? smooth(st.reloadP / 0.12) * smooth((1 - st.reloadP) / 0.14) : 0;
+    const hold = holds[PLAYER_GUN[cur.id]];
+    if (hold) { holdPose(hold, st, p, e, reloading, drop_); return; }
+
+    // A weapon without a Blender hold: gun at the shoulder pocket, hands IK onto its markers.
+    gunPivot.position.copy(cur.pistol ? PISTOL_AT : POCKET);
+    gunPivot.position.y += drop_;
+    if (proneK > 0.01) gunPivot.position.lerp(local.set(-0.16, 0.22, 0.62), proneK);
+    gunPivot.position.z -= st.kick * 0.04;
+    if (cur.pistol) gunPivot.position.z -= e * 0.12;
+    gunPivot.rotation.set(
+      -p + lower * 0.7 + e * 0.35,
+      lower * 0.6 + e * (cur.pistol ? -0.2 : 0.25),
+      e * (cur.pistol ? -0.4 : 0.55),
+    );
+    root.updateMatrixWorld(true);
+
+    const { gun } = cur;
+    gun.root.localToWorld(gripW.copy(gun.grip));
+    gun.root.localToWorld(foreW.copy(gun.fore));
+    root.localToWorld(poleR.set(-0.58, 1.2 + drop_, 0.08));
+    root.localToWorld(poleL.set(0.48, 1.05 + drop_, 0.2));
+    let attached = false;
+    if (reloading) attached = leftTarget(st.reloadP, st.empty, handW);
+    else if (cur.pistol) gun.root.localToWorld(handW.copy(gun.grip).add(local.set(-0.03, -0.012, 0)));
+    else gun.root.localToWorld(handW.copy(gun.fore).add(local.set(-0.04, -0.02, -0.05)));
     solveIK(B.RightArm, B.RightForeArm, B.RightHand, gripW, poleR);
     solveIK(B.LeftArm, B.LeftForeArm, B.LeftHand, handW, poleL);
-    root.getWorldQuaternion(q);
-    // Bind fingers are already a fist; openFingers lerps them to local identity (CC open hand).
-    if (kind === 'point') {
-      orientHand(HR, tmp.set(0, 0, 1).applyQuaternion(q), a.set(0, -1, 0).applyQuaternion(q));
-      orientHand(HL, tmp.set(0, -0.85, 0.2).applyQuaternion(q), a.set(0.35, 0.1, 0.9).applyQuaternion(q));
-      openFingers(HR, 0.05, 1, 0.15); // fist + index out
-      openFingers(HL, 0.85, 0.85, 0.7);
-    } else if (kind === 'salute') {
-      // Tips toward the brow (inward across the temple), palm down — blade faces the camera.
-      orientHand(HR, tmp.set(0.96, 0.25, 0.05).applyQuaternion(q), a.set(0.05, -0.98, 0.05).applyQuaternion(q));
-      orientHand(HL, tmp.set(0, -0.95, 0.2).applyQuaternion(q), a.set(0.35, 0.1, 0.9).applyQuaternion(q));
-      openFingers(HR, 1, 1, 0.9);
-      openFingers(HL, 0.85, 0.85, 0.7);
-    } else if (kind === 'wave') {
-      orientHand(HR, tmp.set(0.05, 0.95, 0.2).applyQuaternion(q), a.set(0, 0.1, 1).applyQuaternion(q));
-      orientHand(HL, tmp.set(0, -0.95, 0.2).applyQuaternion(q), a.set(0.35, 0.1, 0.9).applyQuaternion(q));
-      openFingers(HR, 1, 1, 0.85);
-      openFingers(HL, 0.85, 0.85, 0.7);
-    } else if (kind === 'cheer') {
-      orientHand(HR, tmp.set(-0.1, 1, 0.05).applyQuaternion(q), a.set(0.25, 0, 0.97).applyQuaternion(q));
-      orientHand(HL, tmp.set(0.1, 1, 0.05).applyQuaternion(q), a.set(-0.25, 0, 0.97).applyQuaternion(q));
-      openFingers(HR, 1, 1, 0.85);
-      openFingers(HL, 1, 1, 0.85);
-    } else {
-      openFingers(HR, 0.9, 0.9, 0.75);
-      openFingers(HL, 0.9, 0.9, 0.75);
+    gun.root.getWorldQuaternion(q);
+    fwdW.set(0, 0, -1).applyQuaternion(q);
+    upW.set(0, 1, 0).applyQuaternion(q);
+    rightW.set(1, 0, 0).applyQuaternion(q);
+    orientHand(HR, tmp.copy(fwdW).addScaledVector(upW, -0.35), a.copy(rightW).negate());
+    if (cur.pistol && !reloading) orientHand(HL, tmp.copy(fwdW).multiplyScalar(0.7).addScaledVector(upW, -0.6).addScaledVector(rightW, 0.4), rightW);
+    else orientHand(HL, fwdW, tmp.copy(upW).negate());
+    curlFingers(HR, 1.15, 0.5);
+    curlFingers(HL, reloading ? 0.9 : 1.0, 0.5);
+
+    gun.mag.position.copy(cur.magBase);
+    if (attached) {
+      gun.root.worldToLocal(local.copy(handW));
+      gun.mag.position.add(local.sub(cur.magC));
     }
+    gunPivot.visible = true;
   }
 
   return {
@@ -962,6 +1087,12 @@ export function createPlayerBody() {
       model.updateMatrixWorld(true);
       model.getWorldQuaternion(q);
       X.set(1, 0, 0).applyQuaternion(q); Y.set(0, 1, 0).applyQuaternion(q);
+      // Which leg leads in the walk/run clip, from how far each knee reaches ahead of its hip:
+      // about +1 with the left foot forward, -1 with the right.
+      Z.set(0, 0, 1).applyQuaternion(q);
+      stride = (B.LeftLeg.getWorldPosition(a).sub(B.LeftUpLeg.getWorldPosition(b)).dot(Z)
+        - B.RightLeg.getWorldPosition(a).sub(B.RightUpLeg.getWorldPosition(b)).dot(Z)) / 0.5;
+      gaitSpeed = gait;
 
       // Crouch folds the legs. Emotes stand up so the gesture reads; prone still wins.
       crouchK += (((st.crouch && !st.emote) ? 1 : 0) - crouchK) * Math.min(1, dt * 8);
@@ -1020,111 +1151,8 @@ export function createPlayerBody() {
       plant(model, proneK > 0.35 ? [...feet, [B.Hips, 0.1], [B.Spine2, 0.11], [B.Head, 0.13]] : feet, root.position.y);
       if (proneK > 0.8) model.position.y += 0.03;
       const drop_ = model.position.y;
-      // Rise out of the rifle hunch when an emote starts, and settle back in when it ends.
-      standK = Math.min(1, Math.max(0, standK + (st.emote ? 1 : -1) * dt / 0.4));
-      const raiseChest = () => {
-        if (standK < 0.001 || proneK >= 0.35) return;
-        const headFlat = (out) => {
-          B.Head.getWorldQuaternion(q);
-          out.copy(headFaceL).applyQuaternion(q);
-          out.y = 0;
-          return out.lengthSq() > 1e-8 ? out.normalize() : out.set(0, 0, 1);
-        };
-        headFlat(fwdW);
-        for (const n of Object.keys(torsoRest)) B[n].quaternion.slerp(torsoRest[n], standK);
-        model.updateMatrixWorld(true);
-        headFlat(rightW);
-        const ang = Math.atan2(rightW.z * fwdW.x - rightW.x * fwdW.z, rightW.x * fwdW.x + rightW.z * fwdW.z);
-        if (B.Spine) turn(B.Spine, Y, ang);
-        root.updateMatrixWorld(true);
-      };
-      if (cur.unarmed) {
-        raiseChest();
-        if (st.emote) { emoteArms(st.emote, st.emoteT || 0, drop_); return; }
-        gunFrame.visible = false;
-        nade.root.visible = false;
-        hideBandage(kit);
-        // The idle clip hides the arms in the vest. Hang them at the sides so they read as arms.
-        root.updateMatrixWorld(true);
-        root.localToWorld(gripW.set(-0.32, 0.92 + drop_, 0.16));
-        root.localToWorld(handW.set(0.32, 0.92 + drop_, 0.16));
-        root.localToWorld(poleR.set(-0.62, 1.15 + drop_, 0.02));
-        root.localToWorld(poleL.set(0.62, 1.15 + drop_, 0.02));
-        solveIK(B.RightArm, B.RightForeArm, B.RightHand, gripW, poleR);
-        solveIK(B.LeftArm, B.LeftForeArm, B.LeftHand, handW, poleL);
-        root.getWorldQuaternion(q);
-        orientHand(HR, tmp.set(0, -0.8, 0.35).applyQuaternion(q), a.set(-0.4, 0.2, 0.6).applyQuaternion(q));
-        orientHand(HL, tmp.set(0, -0.8, 0.35).applyQuaternion(q), a.set(0.4, 0.2, 0.6).applyQuaternion(q));
-        curlFingers(HR, 0.45, 0.3);
-        curlFingers(HL, 0.45, 0.3);
-        return;
-      }
-
-      // Upper body follows the aim; sprinting and weapon swaps lower the gun.
-      lower += ((st.sprint || st.switchK > 0 ? 1 : 0) - lower) * Math.min(1, dt * 8);
-      aim += (st.pitch - aim) * Math.min(1, dt * 20);
-      const p = aim * (1 - lower) * (1 - proneK);
-      turn(B.Spine1, X, -p * 0.25);
-      turn(B.Spine2, X, -p * 0.25);
-      turn(B.Spine2, Y, (cur.pistol ? -0.1 : -0.35 * (1 - lower)) * (1 - proneK));
-      turn(B.Head, Y, cur.pistol ? 0.1 : 0.3 * (1 - lower));
-      turn(B.Head, X, -p * 0.35 + (cur.pistol ? 0 : 0.18 * st.ads));
-      raiseChest();
-      if (st.emote) { emoteArms(st.emote, st.emoteT || 0, drop_); return; }
-
-      const bandaging = st.ifak >= 0 && proneK < 0.5;
-      gunFrame.visible = !st.nade && !st.knife && !bandaging;
-      nade.root.visible = false;
-      hideBandage(kit);
-      if (st.nade) { throwPose(st.nade, drop_); return; }
-      if (bandaging) { medPose(st.ifak, drop_); return; }
-      if (st.knife) { knifePose(st, drop_); return; }
-
-      const reloading = st.reloadP >= 0;
-      const e = reloading ? smooth(st.reloadP / 0.12) * smooth((1 - st.reloadP) / 0.14) : 0;
-      const hold = holds[PLAYER_GUN[cur.id]];
-      if (hold) { holdPose(hold, st, p, e, reloading, drop_); return; }
-
-      // A weapon without a Blender hold: gun at the shoulder pocket, hands IK onto its markers.
-      gunPivot.position.copy(cur.pistol ? PISTOL_AT : POCKET);
-      gunPivot.position.y += drop_;
-      if (proneK > 0.01) gunPivot.position.lerp(local.set(-0.16, 0.22, 0.62), proneK);
-      gunPivot.position.z -= st.kick * 0.04;
-      if (cur.pistol) gunPivot.position.z -= e * 0.12;
-      gunPivot.rotation.set(
-        -p + lower * 0.7 + e * 0.35,
-        lower * 0.6 + e * (cur.pistol ? -0.2 : 0.25),
-        e * (cur.pistol ? -0.4 : 0.55),
-      );
-      root.updateMatrixWorld(true);
-
-      const { gun } = cur;
-      gun.root.localToWorld(gripW.copy(gun.grip));
-      gun.root.localToWorld(foreW.copy(gun.fore));
-      root.localToWorld(poleR.set(-0.58, 1.2 + drop_, 0.08));
-      root.localToWorld(poleL.set(0.48, 1.05 + drop_, 0.2));
-      let attached = false;
-      if (reloading) attached = leftTarget(st.reloadP, st.empty, handW);
-      else if (cur.pistol) gun.root.localToWorld(handW.copy(gun.grip).add(local.set(-0.03, -0.012, 0)));
-      else gun.root.localToWorld(handW.copy(gun.fore).add(local.set(-0.04, -0.02, -0.05)));
-      solveIK(B.RightArm, B.RightForeArm, B.RightHand, gripW, poleR);
-      solveIK(B.LeftArm, B.LeftForeArm, B.LeftHand, handW, poleL);
-      gun.root.getWorldQuaternion(q);
-      fwdW.set(0, 0, -1).applyQuaternion(q);
-      upW.set(0, 1, 0).applyQuaternion(q);
-      rightW.set(1, 0, 0).applyQuaternion(q);
-      orientHand(HR, tmp.copy(fwdW).addScaledVector(upW, -0.35), a.copy(rightW).negate());
-      if (cur.pistol && !reloading) orientHand(HL, tmp.copy(fwdW).multiplyScalar(0.7).addScaledVector(upW, -0.6).addScaledVector(rightW, 0.4), rightW);
-      else orientHand(HL, fwdW, tmp.copy(upW).negate());
-      curlFingers(HR, 1.15, 0.5);
-      curlFingers(HL, reloading ? 0.9 : 1.0, 0.5);
-
-      gun.mag.position.copy(cur.magBase);
-      if (attached) {
-        gun.root.worldToLocal(local.copy(handW));
-        gun.mag.position.add(local.sub(cur.magC));
-      }
-      gunPivot.visible = true;
+      armsPose(st, dt, drop_);
+      if (st.emote) emotePose(st);
     },
   };
 }
