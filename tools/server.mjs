@@ -6,7 +6,7 @@ import os from 'node:os';
 import readline from 'node:readline';
 
 const PORT = Number(process.env.PORT) || 27500;
-const MAX_PLAYERS = 3;
+const MAX_PLAYERS = 5;
 
 function lanIps() {
   const out = [];
@@ -14,6 +14,24 @@ function lanIps() {
     for (const n of list || []) if (n.family === 'IPv4' && !n.internal) out.push(n.address);
   }
   return out;
+}
+
+async function publicIp() {
+  const urls = [
+    'https://api.ipify.org',
+    'https://ifconfig.me/ip',
+    'https://icanhazip.com',
+  ];
+  for (const url of urls) {
+    try {
+      const ctrl = AbortSignal.timeout(4000);
+      const res = await fetch(url, { signal: ctrl });
+      if (!res.ok) continue;
+      const ip = (await res.text()).trim();
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip;
+    } catch {}
+  }
+  return null;
 }
 
 const HELP = [
@@ -171,7 +189,7 @@ server.on('connection', (sock) => {
   sock.on('error', gone);
 });
 
-server.on('listening', () => {
+server.on('listening', async () => {
   const ips = lanIps();
   console.log('');
   console.log('IDF Strike server');
@@ -181,8 +199,15 @@ server.on('listening', () => {
   if (ips.length) for (const ip of ips) console.log(`  ${ip}:${PORT}`);
   else console.log('  (no LAN address found)');
   console.log('');
-  console.log('From another house, forward port ' + PORT + ' on your router to this PC');
-  console.log('and give them your public address. Tailscale is not required.');
+  const pub = await publicIp();
+  if (pub) {
+    console.log('From another house (after forwarding port ' + PORT + ' on your router):');
+    console.log(`  ${pub}:${PORT}`);
+  } else {
+    console.log('From another house, forward port ' + PORT + ' on your router to this PC');
+    console.log('and give them your public address (could not look it up automatically).');
+  }
+  console.log('Tailscale is not required.');
   console.log('');
   console.log('Open the game and press HOST. Type help for test commands.');
   console.log('');

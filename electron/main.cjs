@@ -80,7 +80,7 @@ ipcMain.handle('set-display', (_event, mode) => {
 });
 
 const NET_PORT = 27500;
-const MAX_JOINERS = 3;
+const MAX_JOINERS = 5;
 let wss = null;
 let clientSock = null;
 let missionSock = null;

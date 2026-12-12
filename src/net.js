@@ -1,4 +1,4 @@
-// Co-op for up to three friends, with no accounts. The host's game is the mission: it runs the enemies,
+// Co-op for up to five friends (six players total), with no accounts. The host's game is the mission: it runs the enemies,
 // waves and damage. Everyone else sends where they are and what they fired, and draws the host's world.
 // Pressing HOST attaches to a console server if one is listening on this PC (npm run server). Otherwise
 // the game listens itself. Friends on the same network use the address it prints. From another house,
@@ -288,7 +288,7 @@ export function createNet(hooks) {
     if (role !== 'host') return;
     const n = [...peers.values()].filter((p) => p.name).length;
     const where = (window.__netWhere || []).map((ip) => `${ip}:${NET_PORT}`).join('   ');
-    status(`Hosting · ${n}/3 joined${where ? `\nFriends join: ${where}` : ''}`);
+    status(`Hosting · ${n}/5 joined${where ? `\nFriends join: ${where}` : ''}`);
   }
 
   function takeSnap(m) {
@@ -489,7 +489,7 @@ export function createNet(hooks) {
     else if (m.t === 'fx' && hooks.shotFx) hooks.shotFx(m);
     else if (m.t === 'hitfrom' && hooks.hitFrom) hooks.hitFrom(m);
     else if (m.t === 'loot' && hooks.loot) hooks.loot(m.kind);
-    else if (m.t === 'full') { status('That mission is full (4 players).'); stop(); }
+    else if (m.t === 'full') { status('That mission is full (6 players).'); stop(); }
     else if (m.t === 'closed') { if (role === 'client') { status('Lost the host.'); hooks.disconnected(); role = null; } }
     else if (m.t === 'menu') { live = false; cls = null; clearWorld(); hooks.backToMenu(); }
   }
